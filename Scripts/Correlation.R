@@ -1,60 +1,76 @@
-# File: Correlation.R
-# Role: Feature Correlation & Multicollinearity Check for ML Models
-# ========================================================================
+# File: Statistics.R
+# Role: Statistical Analysis for Laptop Dataset
+# ==============================================================================
 
 if (!require("tidyverse")) install.packages("tidyverse")
-if (!require("corrplot")) install.packages("corrplot")
-if (!require("Hmisc")) install.packages("Hmisc")
+if (!require("psych")) install.packages("psych")
 library(tidyverse)
-library(corrplot)
-library(Hmisc)
+library(psych)
 
-# 1. تحميل البيانات النظيفة
-data_path <- "cleaned_data.csv"
-df <- if (file.exists(data_path)) read.csv(data_path) else iris
+# 1. البحث التلقائي عن ملف البيانات (CSV) في المجلد الرئيسي أو مجلد Data
+csv_files <- list.files(path = c(".", "..", "Data", "../Data"), pattern = "\\.csv$", full.names = TRUE)
+# استبعاد ملفات المخرجات إن وجدت
+csv_files <- csv_files[!grepl("statistical_summary", csv_files)]
 
-num_df <- df %>% select(where(is.numeric))
-
-# 2. حساب مصفوفة ارتباط بيرسون واختبار الدلالة الإحصائية
-rcorr_obj <- Hmisc::rcorr(as.matrix(num_df), type = "pearson")
-corr_matrix <- rcorr_obj$r
-p_matrix <- rcorr_obj$P
-
-cat("\n=== 1. Pearson Correlation Matrix ===\n")
-print(round(corr_matrix, 3))
-
-# 3. تحديد الأزواج ذات الارتباط القوي جداً (|r| > 0.80) لتنبيه فريق ML
-cat("\n=== 2. High Multicollinearity Alert (|r| > 0.80) ===\n")
-high_corr <- which(abs(corr_matrix) > 0.80 & upper.tri(corr_matrix), arr.ind = TRUE)
-if (nrow(high_corr) > 0) {
-  for (i in 1:nrow(high_corr)) {
-    v1 <- rownames(corr_matrix)[high_corr[i, 1]]
-    v2 <- colnames(corr_matrix)[high_corr[i, 2]]
-    val <- round(corr_matrix[high_corr[i, 1], high_corr[i, 2]], 3)
-    cat(sprintf("- Strong correlation between [%s] and [%s]: r = %s\n", v1, v2, val))
-  }
+if (length(csv_files) > 0) {
+  # تفضيل الملف النظيف إن وجد، وإلا أخذ أول ملف CSV متاح
+  clean_file <- csv_files[grepl("clean", csv_files, ignore.case = TRUE)]
+  target_file <- if (length(clean_file) > 0) clean_file[1] else csv_files[1]
+  cat("Loaded Dataset:", target_file, "\n")
+  df <- read.csv(target_file)
 } else {
-  cat("No severe multicollinearity detected (all |r| <= 0.80).\n")
+  stop("No CSV dataset found! Please check the file path.")
 }
 
-# 4. رسم وحفظ مصفوفة الارتباط في مجلد Outputs
-dir.create("Outputs", showWarnings = FALSE)
-png("Outputs/correlation_heatmap.png", width = 900, height = 900, res = 130)
-corrplot(corr_matrix,
-         method = "color",
-         type = "upper",
-         order = "hclust",
-         addCoef.col = "black",
-         number.cex = 0.85,
-         tl.col = "black",
-         tl.srt = 45,
-         p.mat = p_matrix,
-         sig.level = 0.05,
-         insig = "blank",
-         diag = FALSE,
-         col = colorRampPalette(c("#2166AC", "#F7F7F7", "#B2182B"))(200),
-         title = "Feature Correlation Matrix (Significant at p < 0.05)",
-         mar = c(0, 0, 2, 0))
-dev.off()
-cat("\n[Saved] Outputs/correlation_heatmap.png\n")
+# حذف عمود الترقيم الزائد (Unnamed: 0) إن وجد
+df <- df %>% select(-matches("^Unnamed|^X$"))
 
+# فصل الأعمدة الرقمية والفئوية
+num_df <- df %>% select(where(is.numeric))
+cat_df <- df %>% select(where(is.factor), where(is.character))
+
+# 2. الإحصاء الوصفي الشامل
+desc_table <- psych::describe(num_df) %>%
+  as.data.frame() %>%
+  select(n, mean, sd, median, min, max, range, skew, kurtosis) %>%
+  round(3)
+
+cat("\n=== 1. Descriptive Statistics (Numeric Features) ===\n")
+print(desc_table)
+
+dir.create("Outputs", showWarnings = FALSE)
+write.csv(desc_table, "Outputs/statistical_summary.csv", row.names = TRUE)
+
+# 3. الإحصاء الوصفي حسب الشركة أو نوع الجهاز (Company / TypeName)
+group_col <- intersect(c("Company", "TypeName"), names(df))[1]
+if (!is.na(group_col) && ncol(num_df) > 0) {
+  cat(paste0("\n=== 2. Summary Statistics Grouped by ", group_col, " ===\n"))
+  grouped_stats <- df %>%
+    group_by(.data[[group_col]]) %>%
+    summarise(
+      Count = n(),
+      across(where(is.numeric), list(
+        Mean = ~round(mean(.x, na.rm = TRUE), 2),
+        Median = ~round(median(.x, na.rm = TRUE), 2)
+      ), .names = "{.col}_{.fn}")
+    ) %>%
+    arrange(desc(Count))
+  print(head(grouped_stats, 10))
+}
+
+# 4. فحص القيم المتطرفة (Outliers) قبل النمذجة
+cat("\n=== 3. Outlier Count per Numeric Feature (IQR Method) ===\n")
+outlier_counts <- sapply(num_df, function(x) {
+  Q1 <- quantile(x, 0.25, na.rm = TRUE)
+  Q3 <- quantile(x, 0.75, na.rm = TRUE)
+  IQR_val <- Q3 - Q1
+  sum(x < (Q1 - 1.5 * IQR_val) | x > (Q3 + 1.5 * IQR_val), na.rm = TRUE)
+})
+print(outlier_counts)
+
+# 5. اختبار التباين (ANOVA) لفحص اختلاف السعر أو الحجم باختلاف نوع اللابتوب
+target_num <- if ("Price" %in% names(num_df)) "Price" else names(num_df)[1]
+if (!is.na(group_col) && length(target_num) > 0) {
+  cat(paste0("\n=== 4. One-Way ANOVA: ", target_num, " across ", group_col, " ===\n"))
+  print(summary(aov(as.formula(paste(target_num, "~", group_col)), data = df)))
+}
